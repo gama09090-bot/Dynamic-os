@@ -1,36 +1,208 @@
-# This is a basic workflow to help you get started with Actions
+name: Build Origin Isle 1.0.2 APK
 
-name: CI
-
-# Controls when the workflow will run
 on:
-  # Triggers the workflow on push or pull request events but only for the "main" branch
   push:
-    branches: [ "main" ]
-  pull_request:
-    branches: [ "main" ]
-
-  # Allows you to run this workflow manually from the Actions tab
+    branches:
+      - main
+      - master
+    paths:
+      - '.github/workflows/origin-isle-1.0.2-build.yml'
+      - '*.zip'
+      - '**/*.zip'
   workflow_dispatch:
+    inputs:
+      source_mode:
+        description: 'Build source from the official v1.0.2 tag or from a ZIP in this repository'
+        required: true
+        type: choice
+        options:
+          - official-tag
+          - uploaded-zip
+        default: official-tag
+      zip_path:
+        description: 'Repository-relative path to the Android source ZIP (used only for uploaded-zip)'
+        required: false
+        type: string
+        default: 'Origin-Isle-1.0.2-source.zip'
 
-# A workflow run is made up of one or more jobs that can run sequentially or in parallel
+permissions:
+  contents: read
+
+concurrency:
+  group: origin-isle-1-0-2-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  # This workflow contains a single job called "build"
   build:
-    # The type of runner that the job will run on
+    name: Build Origin Isle v1.0.2
     runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      SOURCE_MODE: ${{ github.event.inputs.source_mode || 'official-tag' }}
+      ZIP_PATH: ${{ github.event.inputs.zip_path || 'Origin-Isle-1.0.2-source.zip' }}
 
-    # Steps represent a sequence of tasks that will be executed as part of the job
     steps:
-      # Checks-out your repository under $GITHUB_WORKSPACE, so your job can access it
-      - uses: actions/checkout@v4
+      - name: Checkout this workflow repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
-      # Runs a single command using the runners shell
-      - name: Run a one-line script
-        run: echo Hello, world!
+      - name: Checkout official Origin Isle v1.0.2 source
+        if: env.SOURCE_MODE == 'official-tag'
+        uses: actions/checkout@v4
+        with:
+          repository: fvhde/origin-isle
+          ref: v1.0.2
+          path: origin-isle-source
+          persist-credentials: false
 
-      # Runs a set of commands using the runners shell
-      - name: Run a multi-line script
+      - name: Set project directory for official source
+        id: official_project
+        if: env.SOURCE_MODE == 'official-tag'
+        shell: bash
+        run: echo 'dir=origin-isle-source' >> "$GITHUB_OUTPUT"
+
+      - name: Extract uploaded source ZIP
+        id: zip_project
+        if: env.SOURCE_MODE == 'uploaded-zip'
+        shell: bash
         run: |
-          echo Add other actions to build,
-          echo test, and deploy your project.
+          set -euo pipefail
+
+          if [[ ! -f "$ZIP_PATH" ]]; then
+            echo "ERROR: ZIP file not found: $ZIP_PATH" >&2
+            echo "Upload the complete Android Studio source ZIP to the repository, or use source_mode=official-tag." >&2
+            exit 1
+          fi
+
+          DEST="$RUNNER_TEMP/origin-isle-zip-source"
+          mkdir -p "$DEST"
+          unzip -q "$ZIP_PATH" -d "$DEST"
+
+          mapfile -t WRAPPERS < <(find "$DEST" -type f -name gradlew -not -path '*/.gradle/*')
+          if [[ "${#WRAPPERS[@]}" -ne 1 ]]; then
+            echo "ERROR: Expected exactly one Gradle wrapper (gradlew) in the ZIP; found ${#WRAPPERS[@]}." >&2
+            echo "The ZIP must contain one complete Android Studio project, not multiple projects or only an APK." >&2
+            exit 1
+          fi
+
+          PROJECT_DIR="$(dirname "${WRAPPERS[0]}")"
+          echo "dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+
+      - name: Select project directory
+        id: project_dir
+        shell: bash
+        env:
+          OFFICIAL_DIR: ${{ steps.official_project.outputs.dir }}
+          ZIP_DIR: ${{ steps.zip_project.outputs.dir }}
+        run: |
+          set -euo pipefail
+          if [[ "$SOURCE_MODE" == "official-tag" ]]; then
+            PROJECT_DIR="$OFFICIAL_DIR"
+          elif [[ "$SOURCE_MODE" == "uploaded-zip" ]]; then
+            PROJECT_DIR="$ZIP_DIR"
+          else
+            echo "ERROR: Unsupported source mode: $SOURCE_MODE" >&2
+            exit 1
+          fi
+
+          [[ -n "$PROJECT_DIR" && -d "$PROJECT_DIR" ]] || {
+            echo "ERROR: Could not determine the Android project directory." >&2
+            exit 1
+          }
+
+          echo "dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+
+      - name: Validate Origin Isle 1.0.2 project
+        shell: bash
+        working-directory: ${{ steps.project_dir.outputs.dir }}
+        run: |
+          set -euo pipefail
+          test -f gradlew || { echo 'Missing gradlew' >&2; exit 1; }
+          test -f settings.gradle.kts || test -f settings.gradle || {
+            echo 'Missing settings.gradle.kts/settings.gradle' >&2
+            exit 1
+          }
+          test -f app/build.gradle.kts || test -f app/build.gradle || {
+            echo 'Missing app module Gradle build file' >&2
+            exit 1
+          }
+
+          if [[ -f app/build.gradle.kts ]]; then
+            grep -Fq 'versionName = "1.0.2"' app/build.gradle.kts || {
+              echo 'ERROR: This workflow is pinned to Origin Isle versionName 1.0.2.' >&2
+              exit 1
+            }
+            grep -Fq 'minSdk = 34' app/build.gradle.kts || {
+              echo 'ERROR: Expected the v1.0.2 Android minimum SDK (34).' >&2
+              exit 1
+            }
+          else
+            grep -Fq 'versionName "1.0.2"' app/build.gradle || {
+              echo 'ERROR: This workflow is pinned to Origin Isle versionName 1.0.2.' >&2
+              exit 1
+            }
+          fi
+
+          chmod +x gradlew
+          echo 'Project structure and v1.0.2 version checks passed.'
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Install Android SDK 36 packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager \
+            'platform-tools' \
+            'platforms;android-36' \
+            'build-tools;36.0.0'
+
+      - name: Set up Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build debug APK
+        working-directory: ${{ steps.project_dir.outputs.dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./gradlew --no-daemon --stacktrace :app:assembleDebug
+
+      - name: Verify APK and create SHA-256 checksum
+        id: apk
+        shell: bash
+        env:
+          PROJECT_DIR: ${{ steps.project_dir.outputs.dir }}
+        run: |
+          set -euo pipefail
+          APK_DIR="$PROJECT_DIR/app/build/outputs/apk/debug"
+          mkdir -p dist
+
+          mapfile -t APKS < <(find "$APK_DIR" -maxdepth 1 -type f -name '*.apk' -print)
+          if [[ "${#APKS[@]}" -lt 1 ]]; then
+            echo "ERROR: Gradle completed but no debug APK was found in $APK_DIR" >&2
+            exit 1
+          fi
+
+          cp "${APKS[0]}" dist/Origin-Isle-1.0.2-debug.apk
+          (cd dist && sha256sum Origin-Isle-1.0.2-debug.apk > Origin-Isle-1.0.2-debug.apk.sha256)
+          ls -lh dist
+          echo 'APK was generated and its SHA-256 checksum was created.'
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: origin-isle-1.0.2-debug-apk
+          path: |
+            dist/Origin-Isle-1.0.2-debug.apk
+            dist/Origin-Isle-1.0.2-debug.apk.sha256
+          if-no-files-found: error
+          retention-days: 14
